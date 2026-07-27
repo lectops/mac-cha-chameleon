@@ -115,10 +115,21 @@ ensure_rosetta() {
   ok "Rosetta installed."
 }
 
+# Quarantine on Whisky.app or its bundled dylibs can make Wine fail in ways
+# that look nothing like Gatekeeper. Cheap and idempotent, so do it on every
+# run - the early return below used to skip it entirely for a Whisky the user
+# installed themselves, which is the common case.
+dequarantine_whisky() {
+  xattr -dr com.apple.quarantine "$WHISKY_APP" 2>/dev/null || true
+  codesign --verify --deep --strict "$WHISKY_APP" 2>/dev/null \
+    || warn "Whisky's code signature doesn't verify. If the bottle step fails, delete $WHISKY_APP and re-run this installer to get a clean copy."
+}
+
 install_whisky() {
   say "Installing Whisky 3.5.0"
   if [[ -x "$WHISKYCMD" ]]; then
     ok "Whisky already installed at $WHISKY_APP."
+    dequarantine_whisky
     return
   fi
 
@@ -140,7 +151,7 @@ install_whisky() {
   rm -f "$dmg"; rmdir "$mount" 2>/dev/null || true
 
   # Strip quarantine so it opens without a Gatekeeper prompt (it is notarized).
-  xattr -dr com.apple.quarantine "$WHISKY_APP" 2>/dev/null || true
+  dequarantine_whisky
 
   [[ -x "$WHISKYCMD" ]] || die "Whisky installed but WhiskyCmd is missing. Tell Alec."
   ok "Whisky installed."
@@ -214,11 +225,13 @@ bottle_bootstrap_failed() {
 
   if ! wine_smoke_test; then
     warn "Wine can't run even a trivial command here, so this is Whisky's Wine runtime failing on this Mac - not the game and not this installer."
+    warn "The exact cause isn't pinned down yet, so try these in order. They get more expensive as you go down."
+    warn "  1. Delete $WHISKY_APP, then re-run this installer. Takes a minute and rules out a bad or quarantined copy of Whisky."
+    warn "  2. Quit Whisky, delete \"\$HOME/Library/Application Support/com.franke.Whisky/Libraries/Wine\", open Whisky once to re-download the runtime (~300 MB), then re-run this installer."
     local osv; osv="$(sw_vers -productVersion)"
     if [[ "${osv%%.*}" -lt 26 ]]; then
-      warn "This Mac is on macOS ${osv}. The one confirmed case of this failure was macOS 15.7.7, with a Wine runtime byte-identical to one that works on macOS 26. Updating macOS is the first thing to try."
+      warn "  3. Update macOS. This Mac is on ${osv}. This install is confirmed working on macOS 26, and the one other report of this exact failure was also on macOS 15 - but that is a single data point, so try 1 and 2 first."
     fi
-    warn "Otherwise: quit Whisky, delete \"\$HOME/Library/Application Support/com.franke.Whisky/Libraries/Wine\", open Whisky once to re-download the runtime, then re-run this installer."
   fi
 
   die "Couldn't set up the Windows files in the bottle. Send Alec this file: $LOG"
