@@ -33,8 +33,13 @@ if [ -x "$WS" ]; then
   done
 fi
 pkill -9 -f "steam.exe" 2>/dev/null || true
-pkill -9 -f "wineserver" 2>/dev/null || true
-pkill -9 -f "preloader" 2>/dev/null || true
+# Match on the Whisky install path, never on bare "wineserver" or "preloader".
+# Those names belong to every Wine-based app on the Mac, so an unqualified
+# pkill takes CrossOver, Parallels and any other wrapper down with it - and
+# people hitting this script are often mid-migration to exactly those. Whisky's
+# own wineserver and preloader both run out of the com.franke.Whisky tree, so
+# this pattern already covers them; the per-bottle `wineserver -k` loop above
+# is what reaches the Windows-side processes.
 pkill -9 -f "com.franke.Whisky" 2>/dev/null || true
 sleep 2
 
@@ -74,7 +79,7 @@ rm -rf "$CONTAINER" 2>/dev/null || true
 if [ -e "$CONTAINER" ]; then
   warn "Container still present; killing any bottle processes and retrying."
   pkill -9 -f "WINE_ENABLE_POSIX_SIGNALS" 2>/dev/null || true
-  pkill -9 -f "wineserver" 2>/dev/null || true
+  pkill -9 -f "com.franke.Whisky" 2>/dev/null || true   # not bare "wineserver"
   killall -9 Whisky 2>/dev/null || true
   sleep 2
   rm -rf "$CONTAINER" 2>/dev/null || true
