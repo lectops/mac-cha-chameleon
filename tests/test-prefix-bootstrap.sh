@@ -56,5 +56,47 @@ touch "$TMP/weird/drive_c/windows/system32"
 check "system32 is a file" "not-bootstrapped" "$TMP/weird"
 
 echo
+# --- prefix_is_wedged -------------------------------------------------------
+# The issue #1 state: Wine stamped the prefix as initialised but the DLL stage
+# never ran, so every later run skips the bootstrap and fails on kernel32.
+wedged() {
+  local name="$1" want="$2" prefix="$3"
+  prefix_is_wedged "$prefix"; local rc=$?
+  local got="wedged"; [[ $rc -eq 0 ]] || got="not-wedged"
+  if [[ "$got" == "$want" ]]; then
+    echo "PASS: $name -> $got"
+  else
+    echo "FAIL: $name -> got $got, want $want"; fail=1
+  fi
+}
+
+# Stamped + registry hives, but no drive_c at all. Exactly what the reporter's
+# machine looked like, and what killing wineserver mid-bootstrap reproduces.
+mkdir -p "$TMP/wedged"
+touch "$TMP/wedged/.update-timestamp" "$TMP/wedged/system.reg" "$TMP/wedged/user.reg"
+wedged "stamped, no drive_c (issue #1)" "wedged" "$TMP/wedged"
+
+# Stamped, folders made, DLL stage never finished.
+mkdir -p "$TMP/wedged2/drive_c/windows/system32"
+touch "$TMP/wedged2/.update-timestamp"
+wedged "stamped, empty system32" "wedged" "$TMP/wedged2"
+
+# Registry written but no timestamp yet - still mid-bootstrap, still wedged.
+mkdir -p "$TMP/wedged3/drive_c/windows/system32"
+touch "$TMP/wedged3/system.reg"
+wedged "reg hive, empty system32" "wedged" "$TMP/wedged3"
+
+# A brand-new bottle from `WhiskyCmd create`: only Metadata.plist. Nothing has
+# stamped it, so it is virgin, not wedged - resetting it would be pointless.
+mkdir -p "$TMP/virgin"; touch "$TMP/virgin/Metadata.plist"
+wedged "fresh bottle, nothing stamped" "not-wedged" "$TMP/virgin"
+
+# Healthy prefix: stamped AND populated.
+mkdir -p "$TMP/healthy/drive_c/windows/system32"
+touch "$TMP/healthy/.update-timestamp" "$TMP/healthy/system.reg"
+touch "$TMP/healthy/drive_c/windows/system32/kernel32.dll"
+wedged "stamped and populated" "not-wedged" "$TMP/healthy"
+
+echo
 [[ $fail -eq 0 ]] && echo "all prefix-bootstrap tests passed" || echo "some tests FAILED"
 exit $fail
