@@ -218,15 +218,37 @@ prefix_is_wedged() {
 # .update-timestamp alone is NOT enough - the stale registry hives keep the DLL
 # stage from running. Verified: full reset repopulates system32 in ~10s, while
 # a timestamp-only reset still produced an empty system32 after 4 minutes.
-# Metadata.plist is Whisky's own bottle record and must survive.
+#
+# Kept: Metadata.plist (Whisky's bottle record) and "Program Settings" (Whisky's
+# per-bottle config). Neither is Wine prefix state, so neither needs rebuilding.
+#
+# Only `wineserver -k` is used to stop what's running, and only with WINEPREFIX
+# set, so it is scoped to this bottle. Do NOT pkill on wineboot.exe/rundll32.exe:
+# those names are shared by every Wine-based app on the Mac, so it would kill
+# CrossOver, Parallels and other Whisky bottles mid-write. Same reasoning as
+# kill_bottle below.
 reset_prefix() {
   local prefix="${1:?}"
+
+  # Recursive delete - refuse anything that isn't inside Whisky's Bottles dir.
+  case "$prefix" in
+    "$CONTAINER"/Bottles/?*) : ;;
+    *) die "Refusing to reset \"$prefix\": not inside $CONTAINER/Bottles. Tell Alec." ;;
+  esac
+
   local ws="$HOME/Library/Application Support/com.franke.Whisky/Libraries/Wine/bin/wineserver"
-  [[ -x "$ws" ]] && WINEPREFIX="$prefix" "$ws" -k 2>/dev/null || true
-  pkill -9 -f "wineboot.exe" 2>/dev/null || true
-  pkill -9 -f "rundll32.exe" 2>/dev/null || true
-  sleep 2
-  find "$prefix" -mindepth 1 -maxdepth 1 ! -name 'Metadata.plist' -exec rm -rf {} + 2>/dev/null || true
+  if [[ -x "$ws" ]]; then
+    # -k kills every process in this prefix. There is no wineserver flag that
+    # just reports whether one is running (-p sets persistence and would start
+    # one), so settle for a pause: deleting out from under a still-dying
+    # bootstrap is what wedges a prefix in the first place.
+    WINEPREFIX="$prefix" "$ws" -k 2>/dev/null || true
+    sleep 3
+  fi
+
+  find "$prefix" -mindepth 1 -maxdepth 1 \
+    ! -name 'Metadata.plist' ! -name 'Program Settings' -exec rm -rf {} + \
+    || warn "Some bottle files couldn't be removed; the rebuild may still fail."
 }
 
 # Ask Wine to build the prefix and wait for it to actually finish.

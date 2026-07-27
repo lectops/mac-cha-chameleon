@@ -98,5 +98,31 @@ touch "$TMP/healthy/drive_c/windows/system32/kernel32.dll"
 wedged "stamped and populated" "not-wedged" "$TMP/healthy"
 
 echo
+# --- reset_prefix safety ----------------------------------------------------
+# reset_prefix runs `find ... -exec rm -rf`, so the path guard is the only
+# thing standing between a bad bottle_prefix result and deleting a home dir.
+for bad in "/" "$HOME" "$HOME/Documents" "$CONTAINER" "$CONTAINER/Bottles"; do
+  out="$( ( reset_prefix "$bad" ) 2>&1 )"
+  if [[ "$out" == *"Refusing to reset"* ]]; then
+    echo "PASS: refuses $bad"
+  else
+    echo "FAIL: reset_prefix ALLOWED $bad"; fail=1
+  fi
+done
+
+# And it must still clear a genuine bottle, keeping only Whisky's own records.
+SAFE="$CONTAINER/Bottles/TEST-GUARD-$$"
+mkdir -p "$SAFE/drive_c/windows/system32" "$SAFE/Program Settings"
+touch "$SAFE/Metadata.plist" "$SAFE/.update-timestamp" "$SAFE/system.reg" "$SAFE/user.reg"
+reset_prefix "$SAFE" >/dev/null 2>&1
+left="$(cd "$SAFE" && ls -A | sort | tr '\n' ' ')"
+if [[ "$left" == "Metadata.plist Program Settings " ]]; then
+  echo "PASS: clears prefix, keeps Metadata.plist + Program Settings"
+else
+  echo "FAIL: after reset expected only Whisky records, got: $left"; fail=1
+fi
+rm -rf "$SAFE"
+
+echo
 [[ $fail -eq 0 ]] && echo "all prefix-bootstrap tests passed" || echo "some tests FAILED"
 exit $fail
