@@ -75,6 +75,13 @@ preflight() {
 
   ok "Mac looks good: $(sysctl -n machdep.cpu.brand_string), macOS $(sw_vers -productVersion), ${free_gb} GB free, admin user."
 
+  # Whisky supports macOS 15, but its Wine runtime is built against the macOS 26
+  # SDK and the only report of a bottle failing to bootstrap (issue #1) was on
+  # 15.7.7. Not enough evidence to block on it, so warn and keep going.
+  if [[ "$major" -lt 26 ]]; then
+    warn "This Mac is on macOS $(sw_vers -productVersion). Everything is confirmed working on macOS 26; on macOS 15 there is one report of the Windows environment failing to set up. If this installer stops at the bottle step, update macOS and try again."
+  fi
+
   # Steam signs its login tokens with the current time. A wrong clock shows up
   # in the game as "failed user authentication / token not found (user not
   # signed in)" and blocks Steam Cloud sync. Catch it here, no password needed:
@@ -179,6 +186,44 @@ ensure_wine_runtime() {
   [[ -e "$wine" ]] || die "The Windows support files didn't download. Open Whisky once, let it finish, then re-run this installer."
 }
 
+# A failed wineboot still leaves drive_c/windows/system32 behind, but EMPTY:
+# wineboot creates the folder tree first and copies the DLLs in as the last
+# stage. So testing for the folder reports success on a completely broken
+# prefix, and the installer sails on to install Steam into a dead bottle.
+# kernel32.dll is the honest signal - it only lands if the bootstrap finished.
+# Found via issue #1, where system32 existed with 0 files in it.
+prefix_bootstrapped() {
+  [[ -f "${1:?}/drive_c/windows/system32/kernel32.dll" ]]
+}
+
+# Trivial Windows command. Exit 0 means Wine itself works on this Mac; nonzero
+# means the failure is below anything this installer controls.
+wine_smoke_test() {
+  "$WHISKYCMD" run "$BOTTLE" cmd /c ver >/dev/null 2>&1
+}
+
+# Called when the prefix never populated. Separates "Wine is broken on this
+# Mac" from "the bootstrap was interrupted", because the fixes are different
+# and the first one is not something re-running the installer will solve.
+bottle_bootstrap_failed() {
+  local prefix="$1" boot_rc="$2"
+  local count; count="$(ls "$prefix/drive_c/windows/system32" 2>/dev/null | wc -l | tr -d ' ')"
+
+  warn "The bottle's Windows files never finished installing."
+  warn "wineboot exit code: ${boot_rc}; files in system32: ${count} (a working bottle has hundreds)."
+
+  if ! wine_smoke_test; then
+    warn "Wine can't run even a trivial command here, so this is Whisky's Wine runtime failing on this Mac - not the game and not this installer."
+    local osv; osv="$(sw_vers -productVersion)"
+    if [[ "${osv%%.*}" -lt 26 ]]; then
+      warn "This Mac is on macOS ${osv}. The one confirmed case of this failure was macOS 15.7.7, with a Wine runtime byte-identical to one that works on macOS 26. Updating macOS is the first thing to try."
+    fi
+    warn "Otherwise: quit Whisky, delete \"\$HOME/Library/Application Support/com.franke.Whisky/Libraries/Wine\", open Whisky once to re-download the runtime, then re-run this installer."
+  fi
+
+  die "Couldn't set up the Windows files in the bottle. Send Alec this file: $LOG"
+}
+
 create_bottle() {
   say "Creating the Windows environment (\"bottle\")"
   if bottle_prefix >/dev/null 2>&1; then
@@ -193,15 +238,18 @@ create_bottle() {
   # A freshly created bottle has no Wine prefix (drive_c) yet. The GUI dialog only
   # fetches the shared runtime; the per-bottle prefix is created on first Wine run.
   # So: make sure the runtime exists, then bootstrap the prefix ourselves.
-  if [[ ! -d "$prefix/drive_c/windows/system32" ]]; then
+  if ! prefix_bootstrapped "$prefix"; then
     ensure_wine_runtime
     say "Setting up the Windows files inside the bottle (no clicks needed)"
-    "$WHISKYCMD" run "$BOTTLE" wineboot >/dev/null 2>&1 || true   # async; creates drive_c
+    # Keep the exit code. Discarding it here hid a hard wineboot failure (53)
+    # behind a folder that had already been created but never filled in.
+    local boot_rc=0
+    "$WHISKYCMD" run "$BOTTLE" wineboot >/dev/null 2>&1 || boot_rc=$?
     local tries=0
-    until [[ -d "$prefix/drive_c/windows/system32" ]] || [[ $tries -ge 60 ]]; do
+    until prefix_bootstrapped "$prefix" || [[ $tries -ge 60 ]]; do
       sleep 2; tries=$((tries+1))
     done
-    [[ -d "$prefix/drive_c/windows/system32" ]] || die "Couldn't set up the Windows files in the bottle. Tell Alec (log: $LOG)."
+    prefix_bootstrapped "$prefix" || bottle_bootstrap_failed "$prefix" "$boot_rc"
   fi
   ok "Bottle ready at: $prefix"
 }
@@ -445,6 +493,9 @@ self_verify() {
   local sys32="$prefix/drive_c/windows/system32"
   local pass=1
   [[ -x "$WHISKYCMD" ]] || { warn "Whisky missing"; pass=0; }
+  # DXMT copies d3d11.dll in unconditionally, so that check alone can pass on a
+  # bottle whose Wine prefix was never populated. Check a DLL wineboot owns.
+  [[ -f "$sys32/kernel32.dll" ]] || { warn "Bottle's Windows files are missing (no kernel32.dll)"; pass=0; }
   [[ -f "$prefix/drive_c/Program Files (x86)/Steam/steam.exe" ]] || { warn "Steam missing"; pass=0; }
   [[ "$(stat -f%z "$sys32/d3d11.dll" 2>/dev/null || echo 0)" -gt 1000000 ]] || { warn "DXMT d3d11.dll looks like a stub"; pass=0; }
   [[ -f "$HOME/Desktop/Play MECCHA CHAMELEON.command" ]] || { warn "Play launcher missing"; pass=0; }
@@ -480,6 +531,12 @@ main() {
 #   - curl one-liner (bash -c "$(curl ...)"):      BASH_SOURCE[0] is empty  -> run
 #   - sourced (source install.command, in tests):  BASH_SOURCE[0] set, != $0 -> skip
 # Use `if` (not `&& main`) so a false test doesn't trip `set -e`.
-if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "${0}" ]]; then
+#
+# MECCHA_NO_MAIN is the belt-and-braces opt-out. The BASH_SOURCE heuristic alone
+# is ambiguous: a shell reading commands from stdin leaves BASH_SOURCE[0] empty
+# AND sets $0 to the sourced path, which is indistinguishable from the curl
+# one-liner - so `source install.command` at a terminal ran the whole installer.
+if [[ -z "${MECCHA_NO_MAIN:-}" ]] \
+   && [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "${0}" ]]; then
   main "$@"
 fi

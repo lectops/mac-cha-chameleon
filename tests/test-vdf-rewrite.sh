@@ -3,7 +3,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../install.command"
-source "$SRC"   # guard prevents main from running
+MECCHA_NO_MAIN=1 source "$SRC"   # guard prevents main from running
 set +e          # the .command enables `set -e`; the harness must not inherit it
 
 WANT='"\"C:\\Program Files (x86)\\Steam\\steamapps\\common\\MECCHA CHAMELEON\\Chameleon\\Binaries\\Win64\\PenguinHotel-Win64-Shipping.exe\" %command%"'
