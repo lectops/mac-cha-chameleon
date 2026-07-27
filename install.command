@@ -75,6 +75,7 @@ preflight() {
 
   ok "Mac looks good: $(sysctl -n machdep.cpu.brand_string), macOS $(sw_vers -productVersion), ${free_gb} GB free, admin user."
 
+
   # Steam signs its login tokens with the current time. A wrong clock shows up
   # in the game as "failed user authentication / token not found (user not
   # signed in)" and blocks Steam Cloud sync. Catch it here, no password needed:
@@ -108,10 +109,21 @@ ensure_rosetta() {
   ok "Rosetta installed."
 }
 
+# Quarantine on Whisky.app or its bundled dylibs can make Wine fail in ways
+# that look nothing like Gatekeeper. Cheap and idempotent, so do it on every
+# run - the early return below used to skip it entirely for a Whisky the user
+# installed themselves, which is the common case.
+dequarantine_whisky() {
+  xattr -dr com.apple.quarantine "$WHISKY_APP" 2>/dev/null || true
+  codesign --verify --deep --strict "$WHISKY_APP" 2>/dev/null \
+    || warn "Whisky's code signature doesn't verify. If the bottle step fails, delete $WHISKY_APP and re-run this installer to get a clean copy."
+}
+
 install_whisky() {
   say "Installing Whisky 3.5.0"
   if [[ -x "$WHISKYCMD" ]]; then
     ok "Whisky already installed at $WHISKY_APP."
+    dequarantine_whisky
     return
   fi
 
@@ -133,7 +145,7 @@ install_whisky() {
   rm -f "$dmg"; rmdir "$mount" 2>/dev/null || true
 
   # Strip quarantine so it opens without a Gatekeeper prompt (it is notarized).
-  xattr -dr com.apple.quarantine "$WHISKY_APP" 2>/dev/null || true
+  dequarantine_whisky
 
   [[ -x "$WHISKYCMD" ]] || die "Whisky installed but WhiskyCmd is missing. Tell Alec."
   ok "Whisky installed."
@@ -179,6 +191,97 @@ ensure_wine_runtime() {
   [[ -e "$wine" ]] || die "The Windows support files didn't download. Open Whisky once, let it finish, then re-run this installer."
 }
 
+# A failed wineboot still leaves drive_c/windows/system32 behind, but EMPTY:
+# wineboot creates the folder tree first and copies the DLLs in as the last
+# stage. So testing for the folder reports success on a completely broken
+# prefix, and the installer sails on to install Steam into a dead bottle.
+# kernel32.dll is the honest signal - it only lands if the bootstrap finished.
+# Found via issue #1, where system32 existed with 0 files in it.
+prefix_bootstrapped() {
+  [[ -f "${1:?}/drive_c/windows/system32/kernel32.dll" ]]
+}
+
+# A prefix is WEDGED when Wine has stamped it as initialised but the DLLs
+# never landed. Wine writes .update-timestamp and the registry hives up front,
+# then populates system32 in a slower second stage. Interrupt that window and
+# every later run sees the timestamp, concludes the prefix is already set up,
+# skips the bootstrap, and dies with "could not load kernel32.dll, status
+# c0000135". It never self-heals, so re-running the installer can't fix it.
+# Root cause of issue #1; reproduced locally by killing wineserver mid-bootstrap.
+prefix_is_wedged() {
+  local prefix="${1:?}"
+  [[ -e "$prefix/.update-timestamp" || -e "$prefix/system.reg" ]] \
+    && ! prefix_bootstrapped "$prefix"
+}
+
+# Clear a wedged prefix so the next Wine run rebuilds it from scratch. Removing
+# .update-timestamp alone is NOT enough - the stale registry hives keep the DLL
+# stage from running. Verified: full reset repopulates system32 in ~10s, while
+# a timestamp-only reset still produced an empty system32 after 4 minutes.
+#
+# Kept: Metadata.plist (Whisky's bottle record) and "Program Settings" (Whisky's
+# per-bottle config). Neither is Wine prefix state, so neither needs rebuilding.
+#
+# Only `wineserver -k` is used to stop what's running, and only with WINEPREFIX
+# set, so it is scoped to this bottle. Do NOT pkill on wineboot.exe/rundll32.exe:
+# those names are shared by every Wine-based app on the Mac, so it would kill
+# CrossOver, Parallels and other Whisky bottles mid-write. Same reasoning as
+# kill_bottle below.
+reset_prefix() {
+  local prefix="${1:?}"
+
+  # Recursive delete - refuse anything that isn't inside Whisky's Bottles dir.
+  case "$prefix" in
+    "$CONTAINER"/Bottles/?*) : ;;
+    *) die "Refusing to reset \"$prefix\": not inside $CONTAINER/Bottles. Tell Alec." ;;
+  esac
+
+  local ws="$HOME/Library/Application Support/com.franke.Whisky/Libraries/Wine/bin/wineserver"
+  if [[ -x "$ws" ]]; then
+    # -k kills every process in this prefix. There is no wineserver flag that
+    # just reports whether one is running (-p sets persistence and would start
+    # one), so settle for a pause: deleting out from under a still-dying
+    # bootstrap is what wedges a prefix in the first place.
+    WINEPREFIX="$prefix" "$ws" -k 2>/dev/null || true
+    sleep 3
+  fi
+
+  find "$prefix" -mindepth 1 -maxdepth 1 \
+    ! -name 'Metadata.plist' ! -name 'Program Settings' -exec rm -rf {} + \
+    || warn "Some bottle files couldn't be removed; the rebuild may still fail."
+}
+
+# Ask Wine to build the prefix and wait for it to actually finish.
+#
+# Note this does NOT run wineboot, despite the argument. `WhiskyCmd run BOTTLE
+# wineboot` resolves "wineboot" as a path relative to the CURRENT WORKING
+# DIRECTORY, so Wine gets a nonexistent unix path and reports "Could not
+# translate the specified Unix filename to a DOS filename". The prefix is built
+# purely as a side effect of the Wine runtime starting up. That accident is
+# what this installer has always relied on. Passing any argument would do.
+#
+# Exit codes are not a success signal: a fully successful bootstrap returns 1
+# and a wedged prefix returns 53. kernel32.dll is the only thing worth trusting.
+bootstrap_prefix() {
+  local prefix="${1:?}" waited=0
+  "$WHISKYCMD" run "$BOTTLE" wineboot >/dev/null 2>&1 || true
+  # Bootstrap took ~10s on an M4 Max. Allow well over that for slower Macs -
+  # returning early is what wedges the prefix in the first place.
+  until prefix_bootstrapped "$prefix" || [[ $waited -ge 300 ]]; do
+    sleep 5; waited=$((waited+5))
+  done
+  prefix_bootstrapped "$prefix"
+}
+
+bottle_bootstrap_failed() {
+  local prefix="$1"
+  local count; count="$(ls "$prefix/drive_c/windows/system32" 2>/dev/null | wc -l | tr -d ' ')"
+  warn "The bottle's Windows files never finished installing (system32 has ${count} files; a working bottle has ~800)."
+  warn "Tried resetting the bottle and rebuilding it, and it still didn't populate."
+  warn "Next thing to try: quit Whisky, delete \"\$HOME/Library/Application Support/com.franke.Whisky/Libraries/Wine\", open Whisky once to re-download the runtime (~300 MB), then re-run this installer."
+  die "Couldn't set up the Windows files in the bottle. Send Alec this file: $LOG"
+}
+
 create_bottle() {
   say "Creating the Windows environment (\"bottle\")"
   if bottle_prefix >/dev/null 2>&1; then
@@ -193,15 +296,24 @@ create_bottle() {
   # A freshly created bottle has no Wine prefix (drive_c) yet. The GUI dialog only
   # fetches the shared runtime; the per-bottle prefix is created on first Wine run.
   # So: make sure the runtime exists, then bootstrap the prefix ourselves.
-  if [[ ! -d "$prefix/drive_c/windows/system32" ]]; then
+  if ! prefix_bootstrapped "$prefix"; then
     ensure_wine_runtime
-    say "Setting up the Windows files inside the bottle (no clicks needed)"
-    "$WHISKYCMD" run "$BOTTLE" wineboot >/dev/null 2>&1 || true   # async; creates drive_c
-    local tries=0
-    until [[ -d "$prefix/drive_c/windows/system32" ]] || [[ $tries -ge 60 ]]; do
-      sleep 2; tries=$((tries+1))
-    done
-    [[ -d "$prefix/drive_c/windows/system32" ]] || die "Couldn't set up the Windows files in the bottle. Tell Alec (log: $LOG)."
+
+    # Clear a half-built prefix first, otherwise Wine sees the leftover stamp,
+    # decides there is nothing to do, and we wait 5 minutes for a bootstrap
+    # that is never going to start.
+    if prefix_is_wedged "$prefix"; then
+      say "The bottle was left half-built by an earlier run. Resetting it."
+      reset_prefix "$prefix"
+    fi
+
+    say "Setting up the Windows files inside the bottle (takes a minute, no clicks needed)"
+    if ! bootstrap_prefix "$prefix"; then
+      # One reset-and-retry. If the first attempt wedged it, this clears it.
+      warn "First attempt didn't finish. Resetting the bottle and trying once more."
+      reset_prefix "$prefix"
+      bootstrap_prefix "$prefix" || bottle_bootstrap_failed "$prefix"
+    fi
   fi
   ok "Bottle ready at: $prefix"
 }
@@ -445,6 +557,9 @@ self_verify() {
   local sys32="$prefix/drive_c/windows/system32"
   local pass=1
   [[ -x "$WHISKYCMD" ]] || { warn "Whisky missing"; pass=0; }
+  # DXMT copies d3d11.dll in unconditionally, so that check alone can pass on a
+  # bottle whose Wine prefix was never populated. Check a DLL wineboot owns.
+  [[ -f "$sys32/kernel32.dll" ]] || { warn "Bottle's Windows files are missing (no kernel32.dll)"; pass=0; }
   [[ -f "$prefix/drive_c/Program Files (x86)/Steam/steam.exe" ]] || { warn "Steam missing"; pass=0; }
   [[ "$(stat -f%z "$sys32/d3d11.dll" 2>/dev/null || echo 0)" -gt 1000000 ]] || { warn "DXMT d3d11.dll looks like a stub"; pass=0; }
   [[ -f "$HOME/Desktop/Play MECCHA CHAMELEON.command" ]] || { warn "Play launcher missing"; pass=0; }
@@ -480,6 +595,12 @@ main() {
 #   - curl one-liner (bash -c "$(curl ...)"):      BASH_SOURCE[0] is empty  -> run
 #   - sourced (source install.command, in tests):  BASH_SOURCE[0] set, != $0 -> skip
 # Use `if` (not `&& main`) so a false test doesn't trip `set -e`.
-if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "${0}" ]]; then
+#
+# MECCHA_NO_MAIN is the belt-and-braces opt-out. The BASH_SOURCE heuristic alone
+# is ambiguous: a shell reading commands from stdin leaves BASH_SOURCE[0] empty
+# AND sets $0 to the sourced path, which is indistinguishable from the curl
+# one-liner - so `source install.command` at a terminal ran the whole installer.
+if [[ -z "${MECCHA_NO_MAIN:-}" ]] \
+   && [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "${0}" ]]; then
   main "$@"
 fi
